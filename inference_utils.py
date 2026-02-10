@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import Sequence
 
 import cv2
 import numpy as np
+
+
+class ModelFormat(Enum):
+    """YOLOv8 output format."""
+    MONOBLOCK = "monoblock"      # 1 output: [1, 84, N]
+    TRIPLEBLOCK = "tripleblock"  # 3 outputs: boxes, scores, class_ids
 
 
 @dataclass
@@ -147,6 +154,22 @@ def nms(
     return indices.flatten().tolist()
 
 
+def detect_model_format(output_details: list[dict]) -> ModelFormat:
+    """Auto-detect YOLOv8 output format from TFLite output details.
+
+    Args:
+        output_details: List of output tensor details from interpreter.
+
+    Returns:
+        Detected ModelFormat.
+    """
+    if len(output_details) == 1:
+        return ModelFormat.MONOBLOCK
+    elif len(output_details) >= 3:
+        return ModelFormat.TRIPLEBLOCK
+    raise ValueError(f"Unsupported output count: {len(output_details)}")
+
+
 def decode_yolov8_monoblock(
     output: np.ndarray,
     ratio: float,
@@ -210,3 +233,130 @@ def decode_yolov8_monoblock(
             confidence=float(confidences[i]),
         ))
     return detections
+
+
+def decode_yolov8_tripleblock(
+    outputs: list[np.ndarray],
+    ratio: float,
+    pad: tuple[float, float],
+    conf_thres: float = 0.5,
+    iou_thres: float = 0.5,
+    labels: Sequence[str] | None = None,
+) -> list[Detection]:
+    """Decode YOLOv8 tripleblock (3-output) detection tensors.
+
+    Expected tensors:
+        outputs[0]: boxes  [1, N, 4] in (x1, y1, x2, y2) pixel coordinates
+        outputs[1]: scores [1, N]    confidence scores
+        outputs[2]: ids    [1, N]    class indices
+
+    Args:
+        outputs: List of 3 dequantized output tensors.
+        ratio: Scale ratio from letterboxing.
+        pad: (pad_w, pad_h) from letterboxing.
+        conf_thres: Confidence threshold.
+        iou_thres: IoU threshold for NMS.
+        labels: Optional class label names.
+
+    Returns:
+        List of Detection objects.
+    """
+    pad_w, pad_h = pad
+
+    raw_boxes = outputs[0][0]   # [N, 4] xyxy
+    raw_scores = outputs[1][0]  # [N]
+    raw_ids = outputs[2][0]     # [N]
+
+    mask = raw_scores > conf_thres
+    filt_boxes = raw_boxes[mask]
+    filt_scores = raw_scores[mask]
+    filt_ids = raw_ids[mask]
+
+    if len(filt_boxes) == 0:
+        return []
+
+    # Convert xyxy to xywh and undo letterbox
+    x1 = (filt_boxes[:, 0] - pad_h) / ratio
+    y1 = (filt_boxes[:, 1] - pad_w) / ratio
+    x2 = (filt_boxes[:, 2] - pad_h) / ratio
+    y2 = (filt_boxes[:, 3] - pad_w) / ratio
+
+    bw = x2 - x1
+    bh = y2 - y1
+
+    boxes = np.stack([x1, y1, bw, bh], axis=1)
+
+    kept = nms(boxes, filt_scores, conf_thres, iou_thres)
+    detections = []
+    for i in kept:
+        cid = int(filt_ids[i])
+        label = labels[cid] if labels and cid < len(labels) else f"class_{cid}"
+        detections.append(Detection(
+            bbox=tuple(boxes[i].astype(int).tolist()),
+            class_id=cid,
+            label=label,
+            confidence=float(filt_scores[i]),
+        ))
+    return detections
+
+
+def decode_detections(
+    outputs: list[np.ndarray],
+    model_format: ModelFormat,
+    ratio: float,
+    pad: tuple[float, float],
+    conf_thres: float = 0.5,
+    iou_thres: float = 0.5,
+    labels: Sequence[str] | None = None,
+) -> list[Detection]:
+    """Unified decode dispatcher.
+
+    Args:
+        outputs: List of dequantized output tensors.
+        model_format: Detected model format.
+        ratio: Scale ratio from letterboxing.
+        pad: (pad_w, pad_h) from letterboxing.
+        conf_thres: Confidence threshold.
+        iou_thres: IoU threshold for NMS.
+        labels: Optional class label names.
+
+    Returns:
+        List of Detection objects.
+    """
+    if model_format == ModelFormat.MONOBLOCK:
+        return decode_yolov8_monoblock(
+            outputs[0], ratio, pad, conf_thres, iou_thres, labels,
+        )
+    elif model_format == ModelFormat.TRIPLEBLOCK:
+        return decode_yolov8_tripleblock(
+            outputs, ratio, pad, conf_thres, iou_thres, labels,
+        )
+    raise ValueError(f"Unsupported format: {model_format}")
+
+
+def draw_detections(
+    image: np.ndarray,
+    detections: list[Detection],
+    color: tuple[int, int, int] = (0, 255, 0),
+    thickness: int = 2,
+) -> np.ndarray:
+    """Draw detection boxes and labels on image.
+
+    Args:
+        image: BGR image to draw on (will be modified in-place).
+        detections: List of Detection objects.
+        color: BGR color for bounding boxes.
+        thickness: Line thickness.
+
+    Returns:
+        Image with drawn detections.
+    """
+    for det in detections:
+        x, y, w, h = det.bbox
+        cv2.rectangle(image, (x, y), (x + w, y + h), color, thickness)
+        text = f"{det.label} {det.confidence:.2f}"
+        cv2.putText(
+            image, text, (x, y - 5),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1,
+        )
+    return image
